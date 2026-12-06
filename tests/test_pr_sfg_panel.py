@@ -56,3 +56,39 @@ def test_fft_and_ifft_follow_the_same_pair_choice(panel):
 
     _show(panel, "ifft", "Both pairs")
     assert any(l.startswith("Signal") for l in _labels(panel))
+
+
+def test_steps_before_the_fft_are_plotted_in_nm(panel):
+    _show(panel, "raw", "Both pairs")
+    assert panel.plot_widget.ax.get_xlabel() == "Wavelength (nm)"
+    panel._run_from_step("bg_smooth")
+    _show(panel, "bg_smooth", "Both pairs", "Subtracted result")
+    assert panel.plot_widget.ax.get_xlabel() == "Wavelength (nm)"
+    _show(panel, "ifft", "Both pairs")
+    assert "Wavenumber" in panel.plot_widget.ax.get_xlabel()
+
+
+def test_upconversion_change_keeps_the_nm_steps(panel):
+    panel._run_from_step("bg_smooth")
+    cache = panel._cache[panel._matched_index]
+    averaged = cache["averaged"]
+    panel.on_upconversion_changed()
+    assert cache["averaged"] is averaged
+    assert "bg_smooth" not in cache and "normalization" not in cache
+
+
+def test_window_editors_feed_the_config_in_their_units(panel):
+    panel._pre_window_editor.spinbox("start").setValue(790.0)
+    panel._fft_window_editor.spinbox("end").setValue(7.5)
+    cfg = panel._current_config()
+    assert cfg.pre_window.start == 790.0 and cfg.pre_window.end is None
+    assert cfg.fft_window.end == 7.5
+
+
+def test_window_editors_reprocess_from_their_own_step(panel, monkeypatch):
+    panel._run_from_step("bg_smooth")
+    calls = []
+    monkeypatch.setattr(panel, "_auto_process_from", calls.append)
+    panel._pre_window_editor.spinbox("hg_left").setValue(0.7)
+    panel._fft_window_editor.type_combo.setCurrentIndex(0)
+    assert calls == ["bg_smooth", "fft_filter"]

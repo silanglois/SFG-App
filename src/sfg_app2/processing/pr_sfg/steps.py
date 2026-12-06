@@ -7,7 +7,7 @@ from scipy.interpolate import CubicSpline
 from scipy.signal import savgol_filter
 
 from .config import PRSFGConfig
-from .windows import edge_window, fft_mask_window
+from .windows import build_window
 from sfg_app2.processing.baseline import _resolve_offset
 from sfg_app2.processing.smoothing import smooth
 
@@ -32,11 +32,13 @@ class DespikedData:
 
 @dataclass
 class AveragedData:
-    """Per-component averaged intensities on a uniform wavenumber grid.
-    Signal keeps per-frame arrays for error statistics at normalization.
+    """Per-component averaged intensities on the signal's native
+    wavelength (pixel) axis -- no wavenumber conversion yet, that happens
+    after background subtraction. Signal keeps per-frame arrays for error
+    statistics at normalization.
     """
-    wavenumber:       np.ndarray          # uniform grid, max→min (cm⁻¹)
-    sig_frames:       list[np.ndarray]    # per-frame signal (interpolated, not smoothed)
+    wavelength:       np.ndarray          # native axis (nm), as in the file
+    sig_frames:       list[np.ndarray]    # per-frame signal (not smoothed)
     sig_avg:          np.ndarray          # mean across frames
     bg_avg:           np.ndarray
     ref_avg:          np.ndarray
@@ -46,20 +48,24 @@ class AveragedData:
 
 @dataclass
 class BGSubtractedData:
-    """After background subtraction, SG smoothing, and edge window."""
-    wavenumber:             np.ndarray
-    edge_win:               np.ndarray    # edge window weights (for plotting)
-    # smoothed components
-    sig_sm:                 np.ndarray
-    bg_sm:                  np.ndarray
+    """Background subtraction (native nm grid), then conversion +
+    interpolation to a uniform wavenumber grid, then the pre-FFT window.
+    """
+    # ── native wavelength grid ────────────────────────────────────────────────
+    wavelength:             np.ndarray    # nm, native axis
+    sig_sm:                 np.ndarray    # smoothed components
+    bg_sm:                  np.ndarray    # (sample bg includes bg_offset)
     ref_sm:                 np.ndarray
     ref_bg_sm:              np.ndarray
-    sig_frames_sm:          list[np.ndarray]
-    # deltas (smoothed signal - smoothed bg)
-    sig_delta:              np.ndarray    # before edge window
-    sig_delta_windowed:     np.ndarray    # after edge window
+    sig_delta:              np.ndarray    # signal - background
     ref_delta:              np.ndarray
+    # ── uniform wavenumber grid ───────────────────────────────────────────────
+    wavenumber:             np.ndarray    # uniform grid, max→min (cm⁻¹)
+    wavelength_grid:        np.ndarray    # nm of each wavenumber-grid point
+    window:                 np.ndarray    # pre-FFT window weights
+    sig_delta_windowed:     np.ndarray    # interpolated delta × window
     ref_delta_windowed:     np.ndarray
+    sig_frames_delta_windowed: list[np.ndarray]   # per-frame, same treatment
 
 
 @dataclass
@@ -103,8 +109,10 @@ def _interpolate(wavenumber_raw: np.ndarray,
                  n_pts: int) -> tuple[np.ndarray, np.ndarray]:
     """Cubic spline interpolation to uniform wavenumber grid (max → min)."""
     wn_uniform = np.linspace(wavenumber_raw.max(), wavenumber_raw.min(), n_pts)
-    # CubicSpline requires ascending x — flip, interpolate, result is already max→min
-    cs = CubicSpline(wavenumber_raw[::-1], intensity[::-1])
+    # CubicSpline requires ascending x — sort (the file may list
+    # wavelengths either way round); the result is on the max→min grid
+    order = np.argsort(wavenumber_raw)
+    cs = CubicSpline(wavenumber_raw[order], np.asarray(intensity)[order])
     return wn_uniform, cs(wn_uniform)
 
 
@@ -179,8 +187,9 @@ def step_average(
     despiked: DespikedData,
     config: PRSFGConfig,
 ) -> AveragedData:
-    """Step 2 — average frames and interpolate to uniform wavenumber grid.
-    Signal keeps per-frame arrays for downstream error statistics.
+    """Step 2 — average frames on the native wavelength axis. No
+    conversion to wavenumber happens here (see step_bg_smooth). Signal
+    keeps per-frame arrays for downstream error statistics.
     """
     exclude = config.exclude_frames or {}
     excluded_sig = set(exclude.get("signal") or [])
@@ -190,36 +199,39 @@ def step_average(
     if not included_fids:
         raise ValueError("exclude_frames would exclude every signal frame")
 
-    # wavenumber axis from signal's first *included* frame
-    wl_nm = sig_df.frame(included_fids[0])["Wavelength"].to_numpy()
-    wn_raw = _to_wavenumber(wl_nm, config.upconversion_wavelength)
-    n_pts = config.n_interpolation_points or len(wn_raw)
+    # wavelength axis from signal's first *included* frame; every
+    # component is assumed to share the same detector pixel axis
+    wavelength = sig_df.frame(included_fids[0])["Wavelength"].to_numpy(dtype=float)
+    n = len(wavelength)
 
-    # per-frame signal
-    sig_frames = []
-    for fid in included_fids:
-        intensity = sig_df.frame(fid)["Intensity"].to_numpy()
-        wn_uniform, interp = _interpolate(wn_raw, intensity, n_pts)
-        sig_frames.append(interp)
+    def check_len(arr: np.ndarray, what: str) -> np.ndarray:
+        if len(arr) != n:
+            raise ValueError(
+                f"{what} has {len(arr)} points but the signal has {n} -- "
+                "all four files must share the same wavelength axis."
+            )
+        return arr
 
-    sig_avg = np.mean(sig_frames, axis=0) if sig_frames else np.zeros(n_pts)
+    sig_frames = [
+        check_len(sig_df.frame(fid)["Intensity"].to_numpy(dtype=float), f"Signal frame {fid}")
+        for fid in included_fids
+    ]
+    sig_avg = np.mean(sig_frames, axis=0)
 
-    def avg_component(comp, role: str) -> np.ndarray:
+    def avg_component(comp, role: str, label: str) -> np.ndarray:
         intensity = comp.average_spectrum(
             exclude_frames=exclude.get(role)
-        ).frame(1)["Intensity"].to_numpy()
-        _, interp = _interpolate(wn_raw, intensity, n_pts)
-        return interp
-
-    wn_uniform, _ = _interpolate(wn_raw, sig_df.frame(included_fids[0])["Intensity"].to_numpy(), n_pts)
+        ).frame(1)["Intensity"].to_numpy(dtype=float)
+        return check_len(intensity, label)
 
     return AveragedData(
-        wavenumber   = wn_uniform,
+        wavelength   = wavelength,
         sig_frames   = sig_frames,
         sig_avg      = sig_avg,
-        bg_avg       = avg_component(despiked.background, "background"),
-        ref_avg      = avg_component(despiked.reference, "reference"),
-        ref_bg_avg   = avg_component(despiked.ref_background, "reference_background"),
+        bg_avg       = avg_component(despiked.background, "background", "Background"),
+        ref_avg      = avg_component(despiked.reference, "reference", "Reference"),
+        ref_bg_avg   = avg_component(despiked.ref_background, "reference_background",
+                                     "Reference background"),
         n_sig_frames = len(sig_frames),
     )
 
@@ -228,70 +240,96 @@ def step_bg_smooth(
     averaged: AveragedData,
     config: PRSFGConfig,
 ) -> BGSubtractedData:
-    """Step 3 — smooth the backgrounds (config.bg_smoothing /
-    ref_bg_smoothing) and, optionally, signal/reference (Savitzky-Golay),
-    subtract backgrounds, apply edge window to deltas.
+    """Step 3 — background subtraction + window.
+
+    1. Smooth the backgrounds (config.bg_smoothing / ref_bg_smoothing)
+       and, optionally, signal/reference (Savitzky-Golay), add bg_offset
+       (resolved against the *wavelength* axis) and subtract -- all on the
+       native nm grid.
+    2. Convert the deltas to wavenumber and interpolate them onto a
+       uniform grid (the FFT needs uniform spacing).
+    3. Apply the pre-FFT window, whose nm positions snap to the nearest
+       point of that grid.
+
+    Every operation is linear, so averaging still commutes through it
+    (see step_normalize).
     """
-    n = len(averaged.wavenumber)
-    e_win = edge_window(n, config.edge_left, config.edge_right)
+    wl = averaged.wavelength
 
     bg_spec, ref_bg_spec = config.effective_bg_smoothing()
     bg_sm     = smooth(averaged.bg_avg,     bg_spec)
     ref_bg_sm = smooth(averaged.ref_bg_avg, ref_bg_spec)
     sig_sm    = _smooth(averaged.sig_avg,    config.sig_smoothing_window, config.sig_smoothing_order)
     ref_sm    = _smooth(averaged.ref_avg,    config.sig_smoothing_window, config.sig_smoothing_order)
-
     sig_frames_sm = [
         _smooth(f, config.sig_smoothing_window, config.sig_smoothing_order)
         for f in averaged.sig_frames
     ]
 
-    # deltas — add bg_offset to sample background
-    bg_offset = _resolve_offset(averaged.wavenumber, config.bg_offset)
-    sig_delta          = sig_sm - (bg_sm + bg_offset)
-    sig_delta_windowed = sig_delta * e_win
-    ref_delta          = ref_sm - ref_bg_sm
-    ref_delta_windowed = ref_delta * e_win
+    bg_total  = bg_sm + _resolve_offset(wl, config.bg_offset)
+    sig_delta = sig_sm - bg_total
+    ref_delta = ref_sm - ref_bg_sm
+
+    # ── convert to a uniform wavenumber grid ──────────────────────────────────
+    wn_raw = _to_wavenumber(wl, config.upconversion_wavelength)
+    n_pts = config.n_interpolation_points or len(wn_raw)
+    wn_uniform, sig_delta_wn = _interpolate(wn_raw, sig_delta, n_pts)
+    _, ref_delta_wn = _interpolate(wn_raw, ref_delta, n_pts)
+    frames_delta_wn = [_interpolate(wn_raw, f - bg_total, n_pts)[1] for f in sig_frames_sm]
+
+    wavelength_grid = 1e7 / (wn_uniform + 1e7 / config.upconversion_wavelength)
+    win = build_window(wavelength_grid, config.pre_window)
 
     return BGSubtractedData(
-        wavenumber          = averaged.wavenumber,
-        edge_win            = e_win,
+        wavelength          = wl,
         sig_sm              = sig_sm,
-        bg_sm               = bg_sm + bg_offset,
+        bg_sm               = bg_total,
         ref_sm              = ref_sm,
         ref_bg_sm           = ref_bg_sm,
-        sig_frames_sm       = sig_frames_sm,
         sig_delta           = sig_delta,
-        sig_delta_windowed  = sig_delta_windowed,
         ref_delta           = ref_delta,
-        ref_delta_windowed  = ref_delta_windowed,
+        wavenumber          = wn_uniform,
+        wavelength_grid     = wavelength_grid,
+        window              = win,
+        sig_delta_windowed  = sig_delta_wn * win,
+        ref_delta_windowed  = ref_delta_wn * win,
+        sig_frames_delta_windowed = [f * win for f in frames_delta_wn],
     )
+
+
+SPEED_OF_LIGHT_CM_S = 2.99792458e10
+
+
+def fft_time_axis(wavenumber: np.ndarray) -> np.ndarray:
+    """Delay (s) of each bin of the centred FFT of a spectrum sampled on
+    the uniform `wavenumber` grid: bin n//2 is zero delay (that is where
+    _fft_pipeline rolls DC to), spacing 1 / (n · Δσ · c)."""
+    n = len(wavenumber)
+    d_sigma = abs(wavenumber[-1] - wavenumber[0]) / (n - 1)
+    dt = 1.0 / (n * d_sigma * SPEED_OF_LIGHT_CM_S)
+    return (np.arange(n) - n // 2) * dt
 
 
 def step_fft_filter(
     bg_sub: BGSubtractedData,
     config: PRSFGConfig,
 ) -> FFTFilterData:
-    """Step 4 — FFT each delta, apply frequency-domain mask, iFFT.
+    """Step 4 — FFT each windowed delta, apply the time-domain mask
+    (positions in ps, snapped to the nearest bin), iFFT.
     Both the time-domain view (step 5) and wavenumber view (step 6)
     use the arrays produced here.
     """
-    n = len(bg_sub.wavenumber)
-    f_mask = fft_mask_window(n, config)
-
-    # time axis
-    delta_wn = (bg_sub.wavenumber.max() - bg_sub.wavenumber.min()) / (n - 1) * 3e10
-    time_axis = np.linspace(-0.5 / delta_wn, 0.5 / delta_wn, n)
+    time_axis = fft_time_axis(bg_sub.wavenumber)
+    f_mask = build_window(time_axis * 1e12, config.fft_window)
 
     sig_fft,     sig_fft_masked,     sig_ifft     = _fft_pipeline(bg_sub.sig_delta_windowed, f_mask)
     ref_fft,     ref_fft_masked,     ref_ifft     = _fft_pipeline(bg_sub.ref_delta_windowed, f_mask)
 
     # per-frame iFFT for signal (error statistics at normalization)
-    sig_ifft_frames = []
-    for frame_sm in bg_sub.sig_frames_sm:
-        frame_delta = (frame_sm - bg_sub.bg_sm) * bg_sub.edge_win
-        _, _, frame_ifft = _fft_pipeline(frame_delta, f_mask)
-        sig_ifft_frames.append(frame_ifft)
+    sig_ifft_frames = [
+        _fft_pipeline(frame_delta, f_mask)[2]
+        for frame_delta in bg_sub.sig_frames_delta_windowed
+    ]
 
     return FFTFilterData(
         wavenumber       = bg_sub.wavenumber,
@@ -315,8 +353,8 @@ def step_normalize(
 
     complex_chi is computed from the per-frame mean rather than also
     computing a separate "normalize the once-averaged signal" version --
-    every step upstream (interpolation, smoothing, background
-    subtraction, windowing, FFT/mask/iFFT, and normalization by the
+    every step upstream (smoothing, background subtraction,
+    interpolation, windowing, FFT/mask/iFFT, and normalization by the
     fixed reference) is linear, so those two are mathematically
     identical anyway (averaging commutes through every linear step).
     Phase and |χ⁽²⁾|² are NONLINEAR functions of chi, so

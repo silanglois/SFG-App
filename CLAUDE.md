@@ -16,9 +16,14 @@ import Qt.
   signal/background/reference/reference_background quartet plus
   `spectrum_type`.
 - Conventional pipeline order: despike → background subtract → normalize →
-  upconvert. Phase-resolved: despike → average → background subtract → FFT
-  filter → iFFT → normalize. Each step assumes the previous ones already
-  ran — don't reorder without re-checking those assumptions.
+  upconvert. Phase-resolved: despike → average (nm) → background subtract
+  (nm) → convert + interpolate to a uniform wavenumber grid → pre-FFT
+  window → FFT filter (ps) → iFFT → normalize, all inside
+  `processing/pr_sfg/steps.py`. Each step assumes the previous ones already
+  ran — don't reorder without re-checking those assumptions. Both PR
+  windows are `WindowSpec`s in their step's physical units (nm / ps),
+  snapped to the nearest point by `build_window()`; never store them in
+  points.
 - `SpectrumPlotWidget.soft_clear()` (same-step redraw, preserves axes
   structure) vs `full_clear()` (recreates axes from scratch): always use
   `full_clear()` after creating/tearing down a `twinx()` overlay, or

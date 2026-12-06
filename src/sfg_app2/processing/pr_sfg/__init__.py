@@ -1,5 +1,6 @@
 from .config import PRSFGConfig
 from .result import PRSFGResult
+from .windows import WindowSpec, build_window
 from .steps import (
     DespikedData, AveragedData, BGSubtractedData, FFTFilterData,
     DeSpikeParams,

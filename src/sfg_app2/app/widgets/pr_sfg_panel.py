@@ -20,6 +20,9 @@ from sfg_app2.app.utils.phase_wrap import wrap_phase_for_plot
 from sfg_app2.processing.baseline import fit_offset_from_markers, _resolve_offset
 from sfg_app2.processing.smoothing import smooth
 from sfg_app2.app.widgets.smoothing_editor import BackgroundSmoothingEditor
+from sfg_app2.app.widgets.window_params_editor import WindowParamsEditor
+from sfg_app2.processing.pr_sfg.config import PRSFGConfig
+from sfg_app2.processing.pr_sfg.windows import WINDOW_TYPE_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +34,7 @@ PR_STEP_LABELS = {
     "raw":           "Raw",
     "despiked":      "Despiked",
     "averaged":      "Averaged",
-    "bg_smooth":     "BG Subtraction",
+    "bg_smooth":     "BG Sub + Window",
     "fft_filter":    "FFT + Filter",
     "ifft":          "iFFT",
     "normalization": "Normalization",
@@ -119,7 +122,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
         self._add_dock("despike", "Despike parameters", self._build_despike_section())
         self._add_dock("exclude_frames", "Exclude frames", self._build_exclude_frames_section(),
                         expand_horizontally=True)
-        self._add_dock("bg_smooth", "Background subtraction + edge window", self._build_bg_smooth_section())
+        self._add_dock("bg_smooth", "Background subtraction + window", self._build_bg_smooth_section())
         self._add_dock("fft_window", "FFT filter window parameters", self._build_fft_window_section())
         self._add_dock("normalization", "Normalization parameters", self._build_normalization_section())
         main_layout.addWidget(self._dock_main_window)
@@ -392,15 +395,16 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
         line._is_bg_marker = True
 
     def _fit_bg_offset(self, averaged):
-        """averaged: pr_sfg.steps.AveragedData — its bg_avg/wavenumber are
-        used as the curve the markers' residuals are fit against."""
+        """averaged: pr_sfg.steps.AveragedData — its bg_avg/wavelength
+        (nm, markers are placed on the nm plot) are the curve the markers'
+        residuals are fit against."""
         if not self._bg_markers:
             return None
         degree = self._bg_offset_degree.value()
         # Against the smoothed background, i.e. the one actually subtracted.
         return fit_offset_from_markers(
             self._bg_markers, degree,
-            averaged.wavenumber, smooth(averaged.bg_avg, self._bg_smoothing_editor.spec("sample")),
+            averaged.wavelength, smooth(averaged.bg_avg, self._bg_smoothing_editor.spec("sample")),
         )
 
     def _build_bg_smooth_section(self) -> QWidget:
@@ -417,21 +421,6 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
         """
         w = QWidget()
         layout = QVBoxLayout(w)
-
-        edge_row = QHBoxLayout()
-        edge_row.addWidget(QLabel("Edge low wn (pts):"))
-        self._edge_right = QSpinBox()  # controls low-wn end
-        self._edge_right.setRange(1, 1000)
-        self._edge_right.setValue(15)
-        edge_row.addWidget(self._edge_right)
-
-        edge_row.addWidget(QLabel("Edge high wn (pts):"))
-        self._edge_left = QSpinBox()   # controls high-wn end
-        self._edge_left.setRange(1, 1000)
-        self._edge_left.setValue(15)
-        edge_row.addWidget(self._edge_left)
-        edge_row.addStretch()
-        layout.addLayout(edge_row)
 
         style_row = QHBoxLayout()
         style_row.addWidget(QLabel("BG offset degree:"))
@@ -470,111 +459,29 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
         self._bg_smoothing_editor = BackgroundSmoothingEditor()
         layout.addWidget(self._bg_smoothing_editor)
 
-        return w
+        window_label = QLabel(
+            "Window — applied after the subtracted data is converted to "
+            "the uniform wavenumber grid (values snap to the nearest point):"
+        )
+        window_label.setWordWrap(True)
+        window_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(window_label)
+        self._pre_window_editor = WindowParamsEditor(
+            "nm", PRSFGConfig().pre_window, allow_edge_default=True,
+        )
+        layout.addWidget(self._pre_window_editor)
 
-    # window type -> human-readable name, and which params each type reads
-    # (see src/sfg_app2/processing/pr_sfg/windows.py:fft_mask_window)
-    _FFT_WINDOW_TYPE_NAMES = {
-        1: "Box-Car",
-        2: "Box-Car + HG",
-        3: "Double HG",
-        4: "Masking HG",
-    }
-    _FFT_WINDOW_TYPE_PARAMS = {
-        1: {"_fft_start", "_fft_end"},
-        2: {"_fft_start", "_fft_end", "_hg_left"},
-        3: {"_fft_start", "_fft_end", "_hg_left", "_hg_right"},
-        4: {"_fft_start", "_fft_end", "_hg_left",
-            "_mask_start", "_mask_end", "_mask_transition", "_mask_factor"},
-    }
+        return w
 
     def _build_fft_window_section(self) -> QWidget:
-        from PySide6.QtWidgets import QGridLayout
-
+        """FFT mask geometry in ps on the FFT time axis (0 = zero delay),
+        snapped to the nearest time bin by the pipeline."""
         w = QWidget()
         outer = QVBoxLayout(w)
-
-        type_row = QHBoxLayout()
-        type_row.addWidget(QLabel("Type:"))
-        self._fft_window_type = QComboBox()
-        self._fft_window_type.setToolTip(
-            "1 — Box-Car: hard cutoff at Start/End, no taper.\n"
-            "2 — Box-Car + HG: soft taper on the left edge only (HG L).\n"
-            "3 — Double HG: soft taper on both edges (HG L and HG R).\n"
-            "4 — Masking HG: type 2's left taper, plus an attenuated notch\n"
-            "     region (Mask start/end/transition/factor) inside the passband."
-        )
-        for label, val in [
-            ("1 — Box-Car", 1),
-            ("2 — Box-Car + HG", 2),
-            ("3 — Double HG", 3),
-            ("4 — Masking HG", 4),
-        ]:
-            self._fft_window_type.addItem(label, userData=val)
-        self._fft_window_type.setCurrentIndex(2)   # default to type 3
-        type_row.addWidget(self._fft_window_type)
-        type_row.addStretch()
-        outer.addLayout(type_row)
-
-        # form-style rows (label | spinbox), one per param, stacked
-        # vertically — this section now lives in a narrow side column next
-        # to the plot rather than a wide row, so there's no need to cram
-        # everything horizontally
-        grid = QGridLayout()
-
-        # (label widget, spinbox widget, attr name) — attr name is looked up
-        # against _FFT_WINDOW_TYPE_PARAMS to decide visibility per type
-        self._fft_window_rows: list[tuple[QLabel, QWidget, str]] = []
-        for row_idx, (label, attr, default, tooltip) in enumerate([
-            ("Start (pts):", "_fft_start",  30, None),
-            ("End (pts):",   "_fft_end",   110, None),
-            ("HG L (pts):",  "_hg_left",    10, None),
-            ("HG R (pts):",  "_hg_right",   10, None),
-            ("Mask start (pts):", "_mask_start", 150,
-             "Start of the attenuated region within the passband."),
-            ("Mask end (pts):", "_mask_end", 160,
-             "End of the attenuated region within the passband."),
-            ("Mask transition (pts):", "_mask_transition", 5,
-             "HG taper width into and out of the masked region."),
-        ]):
-            lbl = QLabel(label)
-            sb = QSpinBox()
-            sb.setRange(1, 1000)
-            sb.setValue(default)
-            if tooltip:
-                lbl.setToolTip(tooltip)
-                sb.setToolTip(tooltip)
-            setattr(self, attr, sb)
-            grid.addWidget(lbl, row_idx, 0)
-            grid.addWidget(sb, row_idx, 1)
-            self._fft_window_rows.append((lbl, sb, attr))
-
-        mask_factor_row = len(self._fft_window_rows)
-        mask_factor_lbl = QLabel("Mask factor:")
-        mask_factor_tooltip = "Attenuation level inside the masked region (0-1)."
-        mask_factor_lbl.setToolTip(mask_factor_tooltip)
-        self._mask_factor = QDoubleSpinBox()
-        self._mask_factor.setRange(0.0, 1.0)
-        self._mask_factor.setDecimals(2)
-        self._mask_factor.setSingleStep(0.01)
-        self._mask_factor.setValue(0.08)
-        self._mask_factor.setToolTip(mask_factor_tooltip)
-        grid.addWidget(mask_factor_lbl, mask_factor_row, 0)
-        grid.addWidget(self._mask_factor, mask_factor_row, 1)
-        self._fft_window_rows.append((mask_factor_lbl, self._mask_factor, "_mask_factor"))
-
-        outer.addLayout(grid)
+        self._fft_window_editor = WindowParamsEditor("ps", PRSFGConfig().fft_window)
+        outer.addWidget(self._fft_window_editor)
         outer.addStretch()
-        self._update_fft_window_visibility()
         return w
-
-    def _update_fft_window_visibility(self):
-        window_type = self._fft_window_type.currentData()
-        needed = self._FFT_WINDOW_TYPE_PARAMS.get(window_type, set())
-        for lbl, widget, attr in self._fft_window_rows:
-            visible = attr in needed
-            lbl.setVisible(visible)
-            widget.setVisible(visible)
 
     def _build_normalization_section(self) -> QWidget:
         w = QWidget()
@@ -663,8 +570,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
             )
 
         # bg subtraction params → auto-reprocess from bg_smooth step
-        for sb in [self._edge_left, self._edge_right]:
-            sb.valueChanged.connect(lambda: self._auto_process_from("bg_smooth"))
+        self._pre_window_editor.changed.connect(lambda: self._auto_process_from("bg_smooth"))
         self._bg_offset_degree.valueChanged.connect(
             lambda: self._auto_process_from("bg_smooth")
         )
@@ -675,16 +581,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
         self._bg_marker_table.cellChanged.connect(self._on_bg_marker_cell_changed)
 
         # FFT params → auto-reprocess from fft_filter step
-        for sb in [self._fft_start, self._fft_end, self._hg_left, self._hg_right,
-                   self._mask_start, self._mask_end, self._mask_transition,
-                   self._mask_factor]:
-            sb.valueChanged.connect(lambda: self._auto_process_from("fft_filter"))
-        self._fft_window_type.currentIndexChanged.connect(
-            lambda: self._auto_process_from("fft_filter")
-        )
-        self._fft_window_type.currentIndexChanged.connect(
-            self._update_fft_window_visibility
-        )
+        self._fft_window_editor.changed.connect(lambda: self._auto_process_from("fft_filter"))
 
         # normalization params → auto-reprocess from normalization step
         for sb in [self._sample_exp, self._ref_exp, self._phase_corr]:
@@ -815,31 +712,29 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
 
     def on_upconversion_changed(self) -> int:
         """Called by ProcessReviewTab when the shared upconversion
-        wavelength spinbox changes. PR-SFG bakes the wavelength into the
-        wavenumber axis during averaging itself, so every wavelength-
-        dependent cached step (averaged and everything downstream) is
+        wavelength spinbox changes. PR-SFG stays in nm through averaging
+        and background subtraction and converts to wavenumber inside the
+        BG Sub + Window step, so that step and everything downstream is
         invalidated for *every* matched set, not just the currently-viewed
         one — otherwise switching to a previously-processed set could
         silently show results computed with a stale wavelength. The
         currently-viewed set is re-run immediately if it had already been
-        processed that far; other sets simply lose their downstream step
-        radios (handled automatically by set_matched_set()'s existing
-        cached-step check) until reprocessed. Returns how many *other*
-        (not currently-viewed) sets were invalidated, so the caller can
-        tell the user reprocessing is needed.
+        averaged; other sets simply lose their downstream step radios
+        (handled automatically by set_matched_set()'s existing cached-step
+        check) until reprocessed. Returns how many *other* (not
+        currently-viewed) sets were invalidated, so the caller can tell
+        the user reprocessing is needed.
         """
+        downstream = ("bg_smooth", "fft_filter", "ifft", "normalization")
         stale_others = 0
         for idx, c in self._cache.items():
-            had_downstream = any(
-                step in c for step in
-                ("averaged", "bg_smooth", "fft_filter", "ifft", "normalization")
-            )
-            for step in ("averaged", "bg_smooth", "fft_filter", "ifft", "normalization"):
+            had_downstream = any(step in c for step in downstream)
+            for step in downstream:
                 c.pop(step, None)
             if had_downstream and idx != self._matched_index:
                 stale_others += 1
-        if "despiked" in self._cache.get(self._matched_index, {}):
-            self._auto_process_from("averaged")
+        if "averaged" in self._cache.get(self._matched_index, {}):
+            self._auto_process_from("bg_smooth")
         return stale_others
 
     # ── Per-step plotters ─────────────────────────────────────────────────────
@@ -861,7 +756,6 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
     def _plot_raw(self):
         if self._matched_set is None:
             return
-        wl_to_wn = lambda wl: (1e7 / wl) - (1e7 / self._upconversion_wl())
         pair = self._pair()
         source = self._source()
 
@@ -880,10 +774,10 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 excluded = self._get_exclude_frames(self._matched_index, sig_role)
                 for fid in sig_src.data["Frame"].unique():
                     fd = sig_src.frame(fid)
-                    wn = wl_to_wn(fd["Wavelength"].to_numpy())
+                    wl = fd["Wavelength"].to_numpy()
                     is_excluded = fid in excluded
                     self.plot_widget.ax.plot(
-                        wn, fd["Intensity"].to_numpy(),
+                        wl, fd["Intensity"].to_numpy(),
                         alpha=0.2 if is_excluded else 0.8,
                         linestyle=":" if is_excluded else "-",
                         label=f"{pair_label} sig F{fid}" + (" (excluded)" if is_excluded else ""),
@@ -894,10 +788,10 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 excluded = self._get_exclude_frames(self._matched_index, bg_role)
                 for fid in bg_src.data["Frame"].unique():
                     fd = bg_src.frame(fid)
-                    wn = wl_to_wn(fd["Wavelength"].to_numpy())
+                    wl = fd["Wavelength"].to_numpy()
                     is_excluded = fid in excluded
                     self.plot_widget.ax.plot(
-                        wn, fd["Intensity"].to_numpy(),
+                        wl, fd["Intensity"].to_numpy(),
                         linestyle=":" if is_excluded else "--",
                         alpha=0.2 if is_excluded else 0.6,
                         label=f"{pair_label} BG F{fid}" + (" (excluded)" if is_excluded else ""),
@@ -905,7 +799,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 if self._show_spikes_checkbox.isChecked():
                     self._plot_spike_markers(bg_role, bg_src, excluded)
         self.plot_widget.set_labels(
-            xlabel="Wavenumber (cm$^{-1}$)", ylabel="Intensity (counts)", title="Raw"
+            xlabel="Wavelength (nm)", ylabel="Intensity (counts)", title="Raw"
         )
 
     def _plot_spike_markers(self, role: str, raw_source, excluded_frames: set):
@@ -927,16 +821,15 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
             logger.warning("Could not compute spike mask for %s: %s", role, e)
             return
 
-        wl_to_wn = lambda wl: (1e7 / wl) - (1e7 / self._upconversion_wl())
         first = True
         for fid, mask in masks.items():
             if fid in excluded_frames or not np.any(mask):
                 continue
             fd = raw_source.frame(fid)
-            wn = wl_to_wn(fd["Wavelength"].to_numpy())[mask]
+            wl = fd["Wavelength"].to_numpy()[mask]
             y = fd["Intensity"].to_numpy()[mask]
             self.plot_widget.ax.plot(
-                wn, y, marker="x", linestyle="none",
+                wl, y, marker="x", linestyle="none",
                 markersize=8, markerfacecolor="red", markeredgecolor="red",
                 markeredgewidth=2, zorder=7,
                 label="Flagged spikes" if first else "_nolegend_",
@@ -945,7 +838,6 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
 
 
     def _plot_despiked(self, data):
-        wl_to_wn = lambda wl: (1e7 / wl) - (1e7 / self._upconversion_wl())
         pair = self._pair()
         source = self._source()
 
@@ -969,10 +861,10 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 excluded = self._get_exclude_frames(self._matched_index, sig_role)
                 for fid in sig_src.data["Frame"].unique():
                     fd = sig_src.frame(fid)
-                    wn = wl_to_wn(fd["Wavelength"].to_numpy())
+                    wl = fd["Wavelength"].to_numpy()
                     is_excluded = fid in excluded
                     self.plot_widget.ax.plot(
-                        wn, fd["Intensity"].to_numpy(),
+                        wl, fd["Intensity"].to_numpy(),
                         alpha=0.2 if is_excluded else 0.8,
                         linestyle=":" if is_excluded else "-",
                         label=f"{pair_label} sig F{fid}" + (" (excluded)" if is_excluded else ""),
@@ -983,10 +875,10 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 excluded = self._get_exclude_frames(self._matched_index, bg_role)
                 for fid in bg_src.data["Frame"].unique():
                     fd = bg_src.frame(fid)
-                    wn = wl_to_wn(fd["Wavelength"].to_numpy())
+                    wl = fd["Wavelength"].to_numpy()
                     is_excluded = fid in excluded
                     self.plot_widget.ax.plot(
-                        wn, fd["Intensity"].to_numpy(),
+                        wl, fd["Intensity"].to_numpy(),
                         linestyle=":" if is_excluded else "--",
                         alpha=0.2 if is_excluded else 0.6,
                         label=f"{pair_label} BG F{fid}" + (" (excluded)" if is_excluded else ""),
@@ -994,14 +886,12 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 if self._show_spikes_checkbox.isChecked():
                     self._plot_spike_markers(bg_role, raw_sources[bg_role], excluded)
         self.plot_widget.set_labels(
-            xlabel="Wavenumber (cm$^{-1}$)", ylabel="Intensity (counts)", title="Despiked"
+            xlabel="Wavelength (nm)", ylabel="Intensity (counts)", title="Despiked"
         )
 
 
     def _plot_averaged(self, data):
-        pair = self._pair()
-        source = self._source()
-        wn = data.wavenumber
+        wl = data.wavelength
 
         pairs = []
         if self._show_sample():
@@ -1011,41 +901,43 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
 
         for pair_label, sig_y, bg_y in pairs:
             if self._show_signal() and sig_y is not None:
-                self.plot_widget.ax.plot(wn, sig_y, label=f"{pair_label} signal")
+                self.plot_widget.ax.plot(wl, sig_y, label=f"{pair_label} signal")
             if self._show_background() and bg_y is not None:
-                self.plot_widget.ax.plot(wn, bg_y, linestyle="--",
+                self.plot_widget.ax.plot(wl, bg_y, linestyle="--",
                                         alpha=0.7, label=f"{pair_label} BG")
         self.plot_widget.set_labels(
-            xlabel="Wavenumber (cm$^{-1}$)", ylabel="Intensity (counts)", title="Averaged"
+            xlabel="Wavelength (nm)", ylabel="Intensity (counts)", title="Averaged"
         )
 
     def _plot_bg_smooth(self, data):
-        """data = BGSubtractedData"""
-        wn = data.wavenumber
+        """data = BGSubtractedData. Plotted in nm: the subtraction runs on
+        the native wavelength grid; the windowed deltas live on the
+        uniform wavenumber grid, shown at each grid point's wavelength."""
+        wl = data.wavelength
         view = self._view_combo.currentText()
 
         show_sample, show_ref = self._show_sample(), self._show_reference()
 
         if view == "Signal + Background":
             averaged = self._cache.get(self._matched_index, {}).get("averaged")
-            if averaged is not None and len(averaged.bg_avg) == len(wn):
+            if averaged is not None and len(averaged.bg_avg) == len(wl):
                 # Raw (unsmoothed) backgrounds, faint, to judge the smoothing.
                 if show_sample and self._bg_smoothing_editor.spec("sample").is_active:
-                    self.plot_widget.ax.plot(wn, averaged.bg_avg, color="gray",
+                    self.plot_widget.ax.plot(wl, averaged.bg_avg, color="gray",
                                              alpha=0.3, linewidth=0.8)
                 if show_ref and self._bg_smoothing_editor.spec("reference").is_active:
-                    self.plot_widget.ax.plot(wn, averaged.ref_bg_avg, color="gray",
+                    self.plot_widget.ax.plot(wl, averaged.ref_bg_avg, color="gray",
                                              alpha=0.3, linewidth=0.8, linestyle="--")
             if show_sample:
-                self.plot_widget.ax.plot(wn, data.sig_sm,
+                self.plot_widget.ax.plot(wl, data.sig_sm,
                                         label="Signal (smoothed)")
-                self.plot_widget.ax.plot(wn, data.bg_sm,
+                self.plot_widget.ax.plot(wl, data.bg_sm,
                                         linestyle="--", alpha=0.7,
                                         label="Background (smoothed)")
             if show_ref:
-                self.plot_widget.ax.plot(wn, data.ref_sm,
+                self.plot_widget.ax.plot(wl, data.ref_sm,
                                         alpha=0.6, label="Reference (smoothed)")
-                self.plot_widget.ax.plot(wn, data.ref_bg_sm,
+                self.plot_widget.ax.plot(wl, data.ref_bg_sm,
                                         linestyle="--", alpha=0.5,
                                         label="Ref BG (smoothed)")
             if show_sample:
@@ -1053,21 +945,22 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 self._plot_bg_markers()
             title = "BG Subtraction — Signal + Background"
         else:
-            # subtracted result + edge window mask on twin axis
+            # subtracted result + window on twin axis
+            wl_grid = data.wavelength_grid
             if show_sample:
-                self.plot_widget.ax.plot(wn, data.sig_delta_windowed,
+                self.plot_widget.ax.plot(wl_grid, data.sig_delta_windowed,
                                         label="Sample delta (windowed)")
             if show_ref:
-                self.plot_widget.ax.plot(wn, data.ref_delta_windowed,
+                self.plot_widget.ax.plot(wl_grid, data.ref_delta_windowed,
                                         linestyle="--", alpha=0.7,
                                         label="Ref delta (windowed)")
             if show_sample:
-                self.plot_widget.ax.plot(wn, data.sig_delta,
+                self.plot_widget.ax.plot(wl, data.sig_delta,
                                         alpha=0.3, linestyle=":",
                                         label="Sample delta (raw)")
             ax2 = self.plot_widget.ax.twinx()
-            ax2.plot(wn, data.edge_win, color="gray",
-                    linewidth=0.8, linestyle=":", label="Edge window")
+            ax2.plot(wl_grid, data.window, color="gray",
+                    linewidth=0.8, linestyle=":", label="Window")
             ax2.set_ylabel("Window weight", color="gray")
             ax2.set_ylim(-0.1, 1.3)
             lines1, labels1 = self.plot_widget.ax.get_legend_handles_labels()
@@ -1075,11 +968,13 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
             self.plot_widget.ax.legend(
                 lines1 + lines2, labels1 + labels2, fontsize=8
             )
-            title = "BG Subtraction — Subtracted result + edge window"
+            window_type = self._pre_window_editor.window_type()
+            title = (f"BG Subtraction — Subtracted result + window "
+                     f"({window_type}: {WINDOW_TYPE_NAMES.get(window_type, '?')})")
 
         self.plot_widget.ax.axhline(0, color="gray", linewidth=0.5)
         self.plot_widget.set_labels(
-            xlabel="Wavenumber (cm$^{-1}$)", ylabel="Intensity (counts)", title=title
+            xlabel="Wavelength (nm)", ylabel="Intensity (counts)", title=title
         )
 
     def _plot_fft_filter(self, data):
@@ -1102,8 +997,8 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
         lines1, labels1 = self.plot_widget.ax.get_legend_handles_labels()
         lines2, labels2 = ax2.get_legend_handles_labels()
         self.plot_widget.ax.legend(lines1 + lines2, labels1 + labels2, fontsize=8)
-        window_type = self._fft_window_type.currentData()
-        type_name = self._FFT_WINDOW_TYPE_NAMES.get(window_type, "?")
+        window_type = self._fft_window_editor.window_type()
+        type_name = WINDOW_TYPE_NAMES.get(window_type, "?")
         self.plot_widget.set_labels(
             xlabel="Time (ps)", ylabel="FFT amplitude, imaginary (a.u.)",
             title=f"FFT + filter window — {window_type}: {type_name}"
@@ -1392,22 +1287,12 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 "bg_offset_degree":     self._bg_offset_degree.value(),
                 "bg_offset_markers":    [list(pt) for pt in self._bg_markers],
                 "bg_offset":            str(cfg.bg_offset) if cfg.bg_offset is not None else "None",
-                "edge_left":            cfg.edge_left,
-                "edge_right":           cfg.edge_right,
                 "sig_smoothing_window": cfg.sig_smoothing_window,
                 "sig_smoothing_order":  cfg.sig_smoothing_order,
             },
-            "fft_filter": {
-                "window_type":     cfg.window_type,
-                "fft_start":       cfg.fft_start,
-                "fft_end":         cfg.fft_end,
-                "hg_left":         cfg.hg_left,
-                "hg_right":        cfg.hg_right,
-                "mask_start":      cfg.mask_start,
-                "mask_end":        cfg.mask_end,
-                "mask_transition": cfg.mask_transition,
-                "mask_factor":     cfg.mask_factor,
-            },
+            # positions/widths in nm (pre-FFT) and ps (FFT mask)
+            "pre_window": cfg.pre_window.to_dict(),
+            "fft_filter": cfg.fft_window.to_dict(),
             "normalization": {
                 "sample_exposure_s":    cfg.sample_exposure,
                 "reference_exposure_s": cfg.reference_exposure,
@@ -1441,17 +1326,8 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
             sig_smoothing_order     = 0,
             # bg_offset is resolved later, in _run_from_step(), once the
             # averaged background curve markers are fit against exists
-            edge_left               = self._edge_left.value(),
-            edge_right              = self._edge_right.value(),
-            window_type             = self._fft_window_type.currentData(),
-            fft_start               = self._fft_start.value(),
-            fft_end                 = self._fft_end.value(),
-            hg_left                 = self._hg_left.value(),
-            hg_right                = self._hg_right.value(),
-            mask_start               = self._mask_start.value(),
-            mask_end                 = self._mask_end.value(),
-            mask_transition          = self._mask_transition.value(),
-            mask_factor              = self._mask_factor.value(),
+            pre_window              = self._pre_window_editor.spec(),   # nm
+            fft_window              = self._fft_window_editor.spec(),   # ps
             sample_exposure         = self._sample_exp.value(),
             reference_exposure      = self._ref_exp.value(),
             phase_correction_deg    = self._phase_corr.value(),
@@ -1492,22 +1368,11 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
             "despike_threshold": despike.threshold,
             "bg_smoothing": self._bg_smoothing_editor.to_dict(),
             "bg_offset": resolved_offset if isinstance(resolved_offset, (int, float)) else None,
-            "edge_left": config.edge_left,
-            "edge_right": config.edge_right,
-            "window_type": config.window_type,
-            "fft_start": config.fft_start,
-            "fft_end": config.fft_end,
-            "hg_left": config.hg_left,
-            "hg_right": config.hg_right,
+            "pre_window": config.pre_window.to_dict(),   # nm
+            "fft_window": config.fft_window.to_dict(),   # ps
             "phase_correction_deg": config.phase_correction_deg,
             "sample_exposure": config.sample_exposure,
             "reference_exposure": config.reference_exposure,
-            # Only window_type 4 uses these, but that type is selectable
-            # in the notebook, so it needs the geometry to go with it.
-            "mask_start": config.mask_start,
-            "mask_end": config.mask_end,
-            "mask_transition": config.mask_transition,
-            "mask_factor": config.mask_factor,
             "exclude_frames": {role: sorted(frames)
                                for role, frames in config.exclude_frames.items()
                                if frames},

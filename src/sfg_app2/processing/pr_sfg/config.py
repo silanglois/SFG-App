@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 
 from sfg_app2.processing.smoothing import SmoothingSpec
 from sfg_app2.processing.utils import OffsetSpec
+from .windows import WindowSpec
 
 
 @dataclass
@@ -35,27 +36,24 @@ class PRSFGConfig:
     # ── Background offset ─────────────────────────────────────────────────────
     bg_offset: OffsetSpec = None     # OffSetBg — added to sample bg (None/float/coeffs)
 
-    # ── Edge window applied to delta before FFT ───────────────────────────────
-    edge_left: int = 15              # Zero_L_smooth
-    edge_right: int = 15             # Zero_R_smooth
+    # ── Pre-FFT window (nm) ──────────────────────────────────────────────────
+    # Applied to the background-subtracted delta after it has been
+    # converted to the uniform wavenumber grid. Positions/widths are in nm
+    # and snap to the nearest grid point; start/end None = the data edge.
+    pre_window: WindowSpec = field(default_factory=lambda: WindowSpec(
+        window_type=3, start=None, end=None, hg_left=1.0, hg_right=1.0,
+    ))
 
-    # ── FFT mask window ───────────────────────────────────────────────────────
+    # ── FFT mask window (ps) ──────────────────────────────────────────────────
     # 1: Box-Car
     # 2: Box-Car + Happ-Genzel (left edge only)
     # 3: Double Happ-Genzel (both edges)
     # 4: Masking Happ-Genzel (with attenuated region)
-    window_type: int = 3
-
-    fft_start: int = 30              # fft_x_st
-    fft_end: int = 110               # fft_x_end
-    hg_left: int = 10                # L_HG1
-    hg_right: int = 10               # L_HG2 (type 3 only)
-
-    # type 4 only
-    mask_start: int = 150            # L_x_st
-    mask_end: int = 160              # L_x_ed
-    mask_transition: int = 5         # L_mask
-    mask_factor: float = 0.08        # L_factor
+    # Positions/widths in ps on the FFT time axis (0 = zero delay).
+    fft_window: WindowSpec = field(default_factory=lambda: WindowSpec(
+        window_type=3, start=1.0, end=3.6, hg_left=0.3, hg_right=0.3,
+        mask_start=5.0, mask_end=5.3, mask_transition=0.15, mask_factor=0.08,
+    ))
 
     # ── Exposure times ────────────────────────────────────────────────────────
     sample_exposure: float = 300.0   # seconds
@@ -76,14 +74,13 @@ class PRSFGConfig:
     def __post_init__(self):
         self.bg_smoothing = SmoothingSpec.from_dict(self.bg_smoothing)
         self.ref_bg_smoothing = SmoothingSpec.from_dict(self.ref_bg_smoothing)
-        self.edge_left  = int(self.edge_left)
-        self.edge_right = int(self.edge_right)
-        self.fft_start  = int(self.fft_start)
-        self.fft_end    = int(self.fft_end)
+        self.pre_window = WindowSpec.from_dict(self.pre_window)
+        self.fft_window = WindowSpec.from_dict(self.fft_window)
         if self.bg_smoothing_window > 0 and self.bg_smoothing_window % 2 == 0:
             self.bg_smoothing_window += 1
         if self.sig_smoothing_window > 0 and self.sig_smoothing_window % 2 == 0:
             self.sig_smoothing_window += 1
+
     def effective_bg_smoothing(self) -> tuple[SmoothingSpec, SmoothingSpec]:
         """(sample, reference) background smoothing actually applied."""
         if (not self.bg_smoothing.is_active and not self.ref_bg_smoothing.is_active

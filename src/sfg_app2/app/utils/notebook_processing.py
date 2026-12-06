@@ -20,6 +20,7 @@ from .notebook_export import (
     app_version, as_literal, build_source_bundle, code_cell, encode_text,
     markdown_cell, notebook, timestamp as _timestamp,
 )
+from sfg_app2.processing.pr_sfg.config import PRSFGConfig
 
 _ROLES = ("signal", "background", "reference", "reference_background")
 
@@ -118,13 +119,6 @@ UPCONVERSION_NM = {as_literal(float(cfg.get("upconversion_wavelength", 1030.7)))
 
 BACKGROUND_OFFSET = {as_literal(float(cfg.get("bg_offset") or 0.0))}  #@param {{type:"number"}}
 
-EDGE_LEFT = {as_literal(int(cfg.get("edge_left", 15)))}  #@param {{type:"integer"}}
-EDGE_RIGHT = {as_literal(int(cfg.get("edge_right", 15)))}  #@param {{type:"integer"}}
-WINDOW_TYPE = {as_literal(int(cfg.get("window_type", 3)))}  #@param [1, 2, 3, 4] {{type:"raw"}}
-FFT_START = {as_literal(int(cfg.get("fft_start", 30)))}  #@param {{type:"integer"}}
-FFT_END = {as_literal(int(cfg.get("fft_end", 110)))}  #@param {{type:"integer"}}
-HG_LEFT = {as_literal(int(cfg.get("hg_left", 10)))}  #@param {{type:"integer"}}
-HG_RIGHT = {as_literal(int(cfg.get("hg_right", 10)))}  #@param {{type:"integer"}}
 PHASE_CORRECTION_DEG = {as_literal(float(cfg.get("phase_correction_deg", 0.0)))}  #@param {{type:"number"}}
 
 #@markdown Exposure times scale the sample against the reference —
@@ -137,6 +131,16 @@ OUTPUT_NAME = {as_literal(cfg.get("label", "processed"))}  #@param {{type:"strin
 # set in the app. Methods: "none", "savgol" (window, order),
 # "moving_average" (window), "gaussian" (sigma), "median" (window).
 BG_SMOOTHING = {as_literal(cfg.get("bg_smoothing") or {"sample": {"method": "none"}, "reference": {"method": "none"}})}
+
+# Windows, as set in the app. window_type: 1 Box-Car, 2 Box-Car + HG
+# (left taper only), 3 Double HG, 4 Masking HG (type 2 plus an
+# attenuated region; the mask_* fields are only read by type 4).
+# Every position/width snaps to the nearest data point.
+# PRE_WINDOW is in nm, applied after the background-subtracted data is
+# converted to the uniform wavenumber grid; start/end None = data edge.
+PRE_WINDOW = {as_literal(cfg.get("pre_window") or PRSFGConfig().pre_window.to_dict())}
+# FFT_WINDOW is in ps on the FFT time axis (0 = zero delay).
+FFT_WINDOW = {as_literal(cfg.get("fft_window") or PRSFGConfig().fft_window.to_dict())}
 """
 
 
@@ -297,8 +301,7 @@ def _phase_resolved_config_cell(cfg: dict) -> str:
 
     The form fields above cover the parameters worth sweeping; the
     values written out here are the rest of what the app was using —
-    the type-4 mask geometry (inert unless WINDOW_TYPE is 4) and any
-    excluded frames — kept out of the form so it stays readable.
+    any excluded frames — kept out of the form so it stays readable.
     """
     return f"""
 # COMPUTE — replace this cell to override any pipeline setting directly
@@ -309,21 +312,11 @@ config = PRSFGConfig(
     bg_smoothing=BG_SMOOTHING.get("sample"),
     ref_bg_smoothing=BG_SMOOTHING.get("reference"),
     bg_offset=BACKGROUND_OFFSET or None,
-    edge_left=EDGE_LEFT,
-    edge_right=EDGE_RIGHT,
-    window_type=WINDOW_TYPE,
-    fft_start=FFT_START,
-    fft_end=FFT_END,
-    hg_left=HG_LEFT,
-    hg_right=HG_RIGHT,
+    pre_window=PRE_WINDOW,
+    fft_window=FFT_WINDOW,
     phase_correction_deg=PHASE_CORRECTION_DEG,
     sample_exposure=SAMPLE_EXPOSURE_S,
     reference_exposure=REFERENCE_EXPOSURE_S,
-    # Only read when window_type == 4.
-    mask_start={as_literal(int(cfg.get("mask_start", 150)))},
-    mask_end={as_literal(int(cfg.get("mask_end", 160)))},
-    mask_transition={as_literal(int(cfg.get("mask_transition", 5)))},
-    mask_factor={as_literal(float(cfg.get("mask_factor", 0.08)))},
     # Frames excluded from the averages, as set in the app.
     exclude_frames={as_literal(cfg.get("exclude_frames") or {})},
 )
@@ -418,59 +411,63 @@ fig.suptitle("Reference")
 plt.show()
 """.strip()),
 
-        markdown_cell("## 4. Average and interpolate\n\nConverts to wavenumber, "
-                      "averages frames, and puts every component on one uniform grid."),
+        markdown_cell("## 4. Average frames\n\nAverages each component's frames "
+                      "on the detector's own wavelength axis — the data stays in "
+                      "nm until after background subtraction."),
         code_cell("""
 # COMPUTE — replace this cell freely; the cell below only needs
-# `averaged` to expose `.wavenumber`, `.sig_avg` and `.bg_avg`.
+# `averaged` to expose `.wavelength`, `.sig_avg` and `.bg_avg`.
 averaged = step_average(despiked, config)
 """.strip()),
         code_cell("""
 # PLOT — safe to restyle without touching the cell above.
 fig, ax = plt.subplots()
-ax.plot(averaged.wavenumber, averaged.sig_avg, label="signal")
-ax.plot(averaged.wavenumber, averaged.bg_avg, label="background")
-ax.set_xlabel("Wavenumber (cm$^{-1}$)")
+ax.plot(averaged.wavelength, averaged.sig_avg, label="signal")
+ax.plot(averaged.wavelength, averaged.bg_avg, label="background")
+ax.set_xlabel("Wavelength (nm)")
 ax.set_ylabel("Intensity")
 ax.legend()
 ax.set_title("Sample")
 plt.show()
 
 fig, ax = plt.subplots()
-ax.plot(averaged.wavenumber, averaged.ref_avg, label="reference")
-ax.plot(averaged.wavenumber, averaged.ref_bg_avg, label="reference background")
-ax.set_xlabel("Wavenumber (cm$^{-1}$)")
+ax.plot(averaged.wavelength, averaged.ref_avg, label="reference")
+ax.plot(averaged.wavelength, averaged.ref_bg_avg, label="reference background")
+ax.set_xlabel("Wavelength (nm)")
 ax.set_ylabel("Intensity")
 ax.legend()
 ax.set_title("Reference")
 plt.show()
 """.strip()),
 
-        markdown_cell("## 5. Background subtraction and edge taper\n\n"
-                      "Optionally smooths the background before subtracting it, "
-                      "then tapers the edges so the FFT sees no step."),
+        markdown_cell("## 5. Background subtraction, conversion and window\n\n"
+                      "Optionally smooths the background before subtracting it "
+                      "(in nm), converts the result to a uniform wavenumber grid "
+                      "for the FFT, then applies `PRE_WINDOW` (in nm) so the FFT "
+                      "sees no step at the edges."),
         code_cell("""
 # COMPUTE — replace this cell freely; the cell below only needs
-# `bg_sub` to expose `.sig_delta` and `.sig_delta_windowed`.
+# `bg_sub` to expose `.wavelength`/`.sig_delta` (nm grid) and
+# `.wavelength_grid`/`.sig_delta_windowed` (uniform wavenumber grid).
 bg_sub = step_bg_smooth(averaged, config)
 """.strip()),
         code_cell("""
 # PLOT — safe to restyle without touching the cell above.
 fig, ax = plt.subplots()
-ax.plot(bg_sub.wavenumber, bg_sub.sig_delta, label="signal − background")
-ax.plot(bg_sub.wavenumber, bg_sub.sig_delta_windowed, linestyle="--",
-        label="after edge taper")
-ax.set_xlabel("Wavenumber (cm$^{-1}$)")
+ax.plot(bg_sub.wavelength, bg_sub.sig_delta, label="signal − background")
+ax.plot(bg_sub.wavelength_grid, bg_sub.sig_delta_windowed, linestyle="--",
+        label="after window")
+ax.set_xlabel("Wavelength (nm)")
 ax.set_ylabel("Signal − background")
 ax.legend()
 ax.set_title("Sample")
 plt.show()
 
 fig, ax = plt.subplots()
-ax.plot(bg_sub.wavenumber, bg_sub.ref_delta, label="reference − reference background")
-ax.plot(bg_sub.wavenumber, bg_sub.ref_delta_windowed, linestyle="--",
-        label="after edge taper")
-ax.set_xlabel("Wavenumber (cm$^{-1}$)")
+ax.plot(bg_sub.wavelength, bg_sub.ref_delta, label="reference − reference background")
+ax.plot(bg_sub.wavelength_grid, bg_sub.ref_delta_windowed, linestyle="--",
+        label="after window")
+ax.set_xlabel("Wavelength (nm)")
 ax.set_ylabel("Reference − reference background")
 ax.legend()
 ax.set_title("Reference")
@@ -483,8 +480,8 @@ plt.show()
         code_cell("""
 # COMPUTE — replace this cell freely; the cell below only needs
 # `fft_data` to expose `.time_axis`, `.sig_fft` and `.fft_mask`. The mask
-# plot is what shows whether FFT_START/END/HG_LEFT/HG_RIGHT are cutting
-# in the right place.
+# plot is what shows whether FFT_WINDOW (in ps) is cutting in the right
+# place.
 fft_data = step_fft_filter(bg_sub, config)
 """.strip()),
         code_cell("""

@@ -264,12 +264,21 @@ def test_conventional_excluded_frames_reach_the_notebook(process_tab):
 
 
 def test_type_4_mask_geometry_reaches_the_notebook(process_tab):
-    """WINDOW_TYPE 4 is selectable in the notebook, so the mask geometry
-    behind it has to travel too."""
+    """Window type 4 is selectable in the notebook, so the mask geometry
+    behind it has to travel too -- in the units it was set in (ps)."""
     tab, matched = process_tab("phase_resolved")
-    tab._pr_sfg_panel._mask_start.setValue(123)
+    tab._pr_sfg_panel._fft_window_editor.spinbox("mask_start").setValue(12.5)
     source = _processing_source(tab, matched)
-    assert "mask_start=123" in source
+    assert "'mask_start': 12.5" in source
+    assert "fft_window=FFT_WINDOW" in source and "pre_window=PRE_WINDOW" in source
+
+
+def test_pre_window_data_edge_reaches_the_notebook_as_none(process_tab):
+    tab, matched = process_tab("phase_resolved")
+    editor = tab._pr_sfg_panel._pre_window_editor
+    editor.spinbox("end").setValue(795.0)
+    source = _processing_source(tab, matched)
+    assert "PRE_WINDOW = {'window_type': 3, 'start': None, 'end': 795.0" in source
 
 
 def test_phase_resolved_notebook_plots_amplitude_and_error_bands(process_tab):
@@ -397,8 +406,11 @@ def test_phase_resolved_processing_notebook_runs_end_to_end(raw_matched_files, t
         "phase_resolved", folder, roles,
         despike_window=50, despike_threshold=10.0,
         bg_smoothing_window=0, bg_smoothing_order=3, bg_offset=None,
-        edge_left=15, edge_right=15, window_type=3,
-        fft_start=30, fft_end=110, hg_left=10, hg_right=10,
+        # the fixture's fringes sit near 6 ps
+        pre_window={"window_type": 3, "start": None, "end": None,
+                    "hg_left": 0.4, "hg_right": 0.4},
+        fft_window={"window_type": 3, "start": 3.0, "end": 12.0,
+                    "hg_left": 1.0, "hg_right": 1.0},
         phase_correction_deg=0.0,
     )
     path = tmp_path / "phase-resolved.ipynb"

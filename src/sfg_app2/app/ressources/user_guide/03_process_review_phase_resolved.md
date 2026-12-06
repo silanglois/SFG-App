@@ -7,8 +7,17 @@ the conventional equivalent.
 
 ## Step selector
 
-Move through **Raw → Despiked → Averaged → BG Subtraction → FFT +
-Filter → iFFT → Normalization** to inspect the effect of each stage:
+Move through **Raw → Despiked → Averaged → BG Sub + Window → FFT +
+Filter → iFFT → Normalization** to inspect the effect of each stage.
+
+The data stays in **wavelength (nm)** — the detector's own axis —
+through Raw, Despiked, Averaged and background subtraction. It is
+converted to wavenumber (using the upconversion wavelength) and
+interpolated onto a uniform grid only *after* the background is
+subtracted, because the FFT needs evenly spaced points. FFT + Filter is
+shown in **ps**; iFFT and Normalization in **cm⁻¹**. Changing the
+upconversion wavelength therefore only re-runs from BG Sub + Window
+onward.
 
 ## Despike & frame exclusion
 
@@ -19,12 +28,10 @@ each in their own dock. The starting values differ by channel for the
 same reason as in the conventional panel — Sample and Reference at window 50 /
 threshold 20, their backgrounds at window 300 / threshold 10.
 
-## Background subtraction + edge window
+## Background subtraction + window
 
 This dock combines three things:
 
-- **Edge low / Edge high (points)** — an edge-taper window applied to
-  the background-subtracted delta before it goes into the FFT step.
 - **BG offset degree** and the same **click-to-place-marker** /
   editable X/Y table mechanism as the conventional panel's background
   offset — click on the plot in "Signal + Background" view to add a
@@ -34,17 +41,27 @@ This dock combines three things:
 - **Background smoothing** — a method and its parameters for the
   sample background and for the reference background, the same
   choices as in the conventional panel (Savitzky–Golay, moving average,
-  Gaussian, median; windows in points of the interpolated wavenumber
-  grid). The averaged backgrounds are smoothed before they're
-  subtracted. The settings are recorded in the export header, and
-  older exports that only carry a Savitzky–Golay "BG smoothing
-  window" still read back correctly.
+  Gaussian, median; windows in detector points). The averaged
+  backgrounds are smoothed before they're subtracted. The settings are
+  recorded in the export header, and older exports that only carry a
+  Savitzky–Golay "BG smoothing window" still read back correctly.
+- **Window** — applied to the background-subtracted data before it
+  goes into the FFT, so the transform doesn't see a step at the edges
+  of the spectrum. It offers the same four types as the FFT filter
+  window below, with every position and width in **nm**. Leave
+  **Start / End** at 0 ("data edge") to use the full spectrum, or set
+  them to cut the spectrum down to a range. The window is applied on
+  the uniform wavenumber grid the FFT uses, and each nm value snaps to
+  the nearest point of that grid. The default is a Double Happ-Genzel
+  taper of 1 nm at each end. The "Subtracted result" view draws the
+  window over the data.
 
 ## FFT filter window parameters
 
 This is the heart of the PR-SFG pipeline: it isolates the
-signal-of-interest in frequency space before inverse-transforming
-back. The **Type** dropdown controls the filter's shape:
+signal-of-interest in the time domain before inverse-transforming
+back. The **Type** dropdown controls the filter's shape (the same types
+are used by the pre-FFT window above):
 
 | Type | Name | Behavior |
 |---|---|---|
@@ -61,15 +78,19 @@ type 3 is the default. Reach for type 4 specifically when there's an
 unwanted feature *inside* the passband you want to suppress without
 discarding everything around it.
 
-Depending on the selected type, additional spinboxes appear:
-**Start / End** (points) set where the passband begins and ends;
-**HG L / HG R** (points) control how many points the Happ-Genzel
-taper ramps over on the left/right edge respectively (a larger value
-means a gentler roll-off); and for type 4 only, **Mask start / end /
-transition** (points) define where the notch sits and how sharply it
-transitions in and out, while **Mask factor** (0–1) sets how strongly
-that region is attenuated (0 = removed entirely, 1 = no attenuation
-at all).
+Depending on the selected type, additional spinboxes appear. All of
+them are in **ps** on the plot's time axis (0 = zero delay), so you
+can read values straight off the FFT plot; each snaps to the nearest
+time bin. **Start / End** set where the passband begins and ends.
+**HG L / HG R** set how long the Happ-Genzel taper ramps over on the
+left/right edge (a larger value means a gentler roll-off). For type 4
+only, **Mask start / end / transition** define where the notch sits
+and how sharply it transitions in and out, while **Mask factor** (0–1)
+sets how strongly that region is attenuated (0 = removed entirely,
+1 = no attenuation at all).
+
+Exports made before these windows took nm/ps values still show their
+original point-based settings in the processing-parameters viewer.
 
 ## Normalization parameters
 
@@ -103,10 +124,11 @@ without reprocessing.
 
 Right-click a matched set and choose **Export processing notebook…** to
 write a Jupyter notebook that walks the PR-SFG pipeline one stage at a
-time — despike, average and interpolate, background subtraction and
-edge taper, FFT filter, normalization — with your current parameters
-pre-filled as editable form fields. It is the clearest way to see what
-the FFT window or the edge taper is actually doing: the filter plot
+time — despike, average, background subtraction + conversion + window,
+FFT filter, normalization — with your current parameters pre-filled
+(the two windows as `PRE_WINDOW` in nm and `FFT_WINDOW` in ps). It is
+the clearest way to see what the FFT window or the pre-FFT window is
+actually doing: the filter plot
 shows the mask drawn over the signal it's cutting, and sample and
 reference are plotted separately at every stage that changes them.
 

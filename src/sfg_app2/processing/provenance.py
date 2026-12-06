@@ -153,10 +153,49 @@ def format_conventional_provenance(provenance: dict) -> list[str]:
     return lines
 
 
+# PR-SFG window fields (processing/pr_sfg/windows.py WindowSpec) and
+# whether each carries the window's axis unit in its header key.
+_WINDOW_FIELDS = [
+    ("window_type", False), ("start", True), ("end", True),
+    ("hg_left", True), ("hg_right", True), ("mask_start", True),
+    ("mask_end", True), ("mask_transition", True), ("mask_factor", False),
+]
+# (provenance key, header label, unit)
+PR_WINDOWS = [("pre_window", "Pre-FFT window", "nm"), ("fft_filter", "FFT", "ps")]
+_EDGE = "data edge"
+
+
+def _window_header_key(label: str, field: str, has_unit: bool, unit: str) -> str:
+    return f"{label} {field}_{unit}" if has_unit else f"{label} {field}"
+
+
+def format_window_lines(label: str, window: dict, unit: str) -> list[str]:
+    """Header lines for one PR-SFG window, e.g. "# FFT start_ps: 1.0".
+    A start/end of None means the data edge."""
+    lines = []
+    for field, has_unit in _WINDOW_FIELDS:
+        v = window.get(field, "N/A")
+        if v is None:
+            v = _EDGE
+        key = _window_header_key(label, field, has_unit, unit) + ":"
+        lines.append(f"# {key:<36}{v}")
+    return lines
+
+
+def parse_window_lines(raw: dict, label: str, unit: str) -> dict:
+    """Inverse of format_window_lines() on the lowercased header dict;
+    {} when the header has no such window (older exports)."""
+    out = {}
+    for field, has_unit in _WINDOW_FIELDS:
+        v = raw.get(_window_header_key(label, field, has_unit, unit).lower())
+        if v is not None:
+            out[field] = None if v == _EDGE else v
+    return out if any(k != "window_type" for k in out) else {}
+
+
 def format_phase_resolved_provenance(provenance: dict) -> list[str]:
     d = provenance.get("despike", {})
     bg = provenance.get("background_subtraction", {})
-    fft = provenance.get("fft_filter", {})
     norm = provenance.get("normalization", {})
     up = provenance.get("upconversion", {})
 
@@ -186,22 +225,15 @@ def format_phase_resolved_provenance(provenance: dict) -> list[str]:
         f"# BG subtraction offset degree:       {bg.get('bg_offset_degree', 'N/A')}",
         f"# BG subtraction offset markers:      {format_markers(bg.get('bg_offset_markers'))}",
         f"# BG subtraction offset:              {bg.get('bg_offset', 'N/A')}",
-        f"# BG subtraction edge_left_pts:       {bg.get('edge_left', 'N/A')}",
-        f"# BG subtraction edge_right_pts:      {bg.get('edge_right', 'N/A')}",
     ]
     lines += format_bg_smoothing(provenance)
     lines += [
         f"# Signal smoothing window:            {bg.get('sig_smoothing_window', 'N/A')}",
         f"# Signal smoothing order:             {bg.get('sig_smoothing_order', 'N/A')}",
-        f"# FFT window_type:                    {fft.get('window_type', 'N/A')}",
-        f"# FFT start_pts:                      {fft.get('fft_start', 'N/A')}",
-        f"# FFT end_pts:                        {fft.get('fft_end', 'N/A')}",
-        f"# FFT hg_left_pts:                    {fft.get('hg_left', 'N/A')}",
-        f"# FFT hg_right_pts:                   {fft.get('hg_right', 'N/A')}",
-        f"# FFT mask_start_pts:                 {fft.get('mask_start', 'N/A')}",
-        f"# FFT mask_end_pts:                   {fft.get('mask_end', 'N/A')}",
-        f"# FFT mask_transition_pts:             {fft.get('mask_transition', 'N/A')}",
-        f"# FFT mask_factor:                    {fft.get('mask_factor', 'N/A')}",
+    ]
+    for key, label, unit in PR_WINDOWS:
+        lines += format_window_lines(label, provenance.get(key, {}), unit)
+    lines += [
         f"# Normalization sample_exposure_s:     {norm.get('sample_exposure_s', 'N/A')}",
         f"# Normalization reference_exposure_s:  {norm.get('reference_exposure_s', 'N/A')}",
         f"# Normalization phase_correction_deg:  {norm.get('phase_correction_deg', 'N/A')}",
@@ -388,22 +420,28 @@ def parse_export_header(path: Path) -> tuple[list[str], dict, dict]:
             "bg_offset_degree": raw.get("bg subtraction offset degree"),
             "bg_offset_markers": parse_markers(raw.get("bg subtraction offset markers")),
             "bg_offset": raw.get("bg subtraction offset"),
-            "edge_left": raw.get("bg subtraction edge_left_pts"),
-            "edge_right": raw.get("bg subtraction edge_right_pts"),
             "sig_smoothing_window": raw.get("signal smoothing window"),
             "sig_smoothing_order": raw.get("signal smoothing order"),
         }
-        provenance["fft_filter"] = {
-            "window_type": raw.get("fft window_type"),
-            "fft_start": raw.get("fft start_pts"),
-            "fft_end": raw.get("fft end_pts"),
-            "hg_left": raw.get("fft hg_left_pts"),
-            "hg_right": raw.get("fft hg_right_pts"),
-            "mask_start": raw.get("fft mask_start_pts"),
-            "mask_end": raw.get("fft mask_end_pts"),
-            "mask_transition": raw.get("fft mask_transition_pts"),
-            "mask_factor": raw.get("fft mask_factor"),
-        }
+        for key, label, unit in PR_WINDOWS:
+            provenance[key] = parse_window_lines(raw, label, unit)
+        if not provenance["fft_filter"] and "fft start_pts" in raw:
+            # Exports from before the windows took physical units: the
+            # edge taper and FFT mask were in points. Kept under their
+            # old keys so the params dialog can still show them as such.
+            provenance["background_subtraction"]["edge_left"] = raw.get("bg subtraction edge_left_pts")
+            provenance["background_subtraction"]["edge_right"] = raw.get("bg subtraction edge_right_pts")
+            provenance["fft_filter"] = {
+                "window_type": raw.get("fft window_type"),
+                "fft_start": raw.get("fft start_pts"),
+                "fft_end": raw.get("fft end_pts"),
+                "hg_left": raw.get("fft hg_left_pts"),
+                "hg_right": raw.get("fft hg_right_pts"),
+                "mask_start": raw.get("fft mask_start_pts"),
+                "mask_end": raw.get("fft mask_end_pts"),
+                "mask_transition": raw.get("fft mask_transition_pts"),
+                "mask_factor": raw.get("fft mask_factor"),
+            }
         provenance["normalization"] = {
             "sample_exposure_s": raw.get("normalization sample_exposure_s"),
             "reference_exposure_s": raw.get("normalization reference_exposure_s"),

@@ -67,6 +67,30 @@ def _conventional_rows(provenance: dict) -> list[tuple[str, str]]:
     return rows
 
 
+_WINDOW_ROW_LABELS = [
+    ("window_type", "window type", False),
+    ("start", "start", True),
+    ("end", "end", True),
+    ("hg_left", "HG left", True),
+    ("hg_right", "HG right", True),
+    ("mask_start", "mask start", True),
+    ("mask_end", "mask end", True),
+    ("mask_transition", "mask transition", True),
+    ("mask_factor", "mask factor", False),
+]
+
+
+def _window_rows(title: str, window: dict, unit: str) -> list[tuple[str, str]]:
+    """Rows for one PR-SFG window (WindowSpec dict); a start/end of None
+    is the data edge."""
+    rows = []
+    for key, label, has_unit in _WINDOW_ROW_LABELS:
+        v = window.get(key)
+        text = "data edge" if key in ("start", "end") and key in window and v is None else _fmt(v)
+        rows.append((f"{title} — {label}" + (f" ({unit})" if has_unit else ""), text))
+    return rows
+
+
 def _phase_resolved_rows(provenance: dict) -> list[tuple[str, str]]:
     rows = _source_rows(provenance)
     rows += _despike_rows(provenance.get("despike", {}))
@@ -74,27 +98,35 @@ def _phase_resolved_rows(provenance: dict) -> list[tuple[str, str]]:
     bg = provenance.get("background_subtraction", {})
     rows += [
         ("BG subtraction — offset",          _fmt(bg.get("bg_offset"))),
-        ("BG subtraction — edge left (pts)", _fmt(bg.get("edge_left"))),
-        ("BG subtraction — edge right (pts)", _fmt(bg.get("edge_right"))),
     ]
+    fft = provenance.get("fft_filter", {})
+    legacy = "fft_start" in fft   # exported before windows took nm/ps units
+    if legacy:
+        rows += [
+            ("BG subtraction — edge left (pts)", _fmt(bg.get("edge_left"))),
+            ("BG subtraction — edge right (pts)", _fmt(bg.get("edge_right"))),
+        ]
     rows += _bg_smoothing_rows(provenance)
     rows += [
         ("Signal smoothing — window",        _fmt(bg.get("sig_smoothing_window"))),
         ("Signal smoothing — order",         _fmt(bg.get("sig_smoothing_order"))),
     ]
 
-    fft = provenance.get("fft_filter", {})
-    rows += [
-        ("FFT — window type",           _fmt(fft.get("window_type"))),
-        ("FFT — start (pts)",           _fmt(fft.get("fft_start"))),
-        ("FFT — end (pts)",             _fmt(fft.get("fft_end"))),
-        ("FFT — HG left (pts)",         _fmt(fft.get("hg_left"))),
-        ("FFT — HG right (pts)",        _fmt(fft.get("hg_right"))),
-        ("FFT — mask start (pts)",      _fmt(fft.get("mask_start"))),
-        ("FFT — mask end (pts)",        _fmt(fft.get("mask_end"))),
-        ("FFT — mask transition (pts)", _fmt(fft.get("mask_transition"))),
-        ("FFT — mask factor",           _fmt(fft.get("mask_factor"))),
-    ]
+    if not legacy:
+        rows += _window_rows("Pre-FFT window", provenance.get("pre_window", {}), "nm")
+        rows += _window_rows("FFT", fft, "ps")
+    else:
+        rows += [
+            ("FFT — window type",           _fmt(fft.get("window_type"))),
+            ("FFT — start (pts)",           _fmt(fft.get("fft_start"))),
+            ("FFT — end (pts)",             _fmt(fft.get("fft_end"))),
+            ("FFT — HG left (pts)",         _fmt(fft.get("hg_left"))),
+            ("FFT — HG right (pts)",        _fmt(fft.get("hg_right"))),
+            ("FFT — mask start (pts)",      _fmt(fft.get("mask_start"))),
+            ("FFT — mask end (pts)",        _fmt(fft.get("mask_end"))),
+            ("FFT — mask transition (pts)", _fmt(fft.get("mask_transition"))),
+            ("FFT — mask factor",           _fmt(fft.get("mask_factor"))),
+        ]
 
     norm = provenance.get("normalization", {})
     rows += [

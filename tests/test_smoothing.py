@@ -81,7 +81,7 @@ def test_conventional_background_is_smoothed_before_offset():
 def _averaged():
     n = _X.size
     return AveragedData(
-        wavenumber=np.linspace(3000, 2800, n), sig_frames=[np.ones(n)], sig_avg=np.ones(n),
+        wavelength=np.linspace(787.27, 799.86, n), sig_frames=[np.ones(n)], sig_avg=np.ones(n),
         bg_avg=_noisy(1), ref_avg=np.ones(n), ref_bg_avg=_noisy(2), n_sig_frames=1,
     )
 

@@ -49,7 +49,7 @@ The PR-SFG Normalization step's **Show errors** checkbox (and the
 Spectra Library's error bands for phase-resolved entries) come from a
 per-frame re-analysis, not an analytic noise-propagation formula: each
 raw acquisition frame is pushed independently through the exact same
-background subtraction, edge window, FFT filter, and reference used to
+background subtraction, pre-FFT window, FFT filter, and reference used to
 produce the main result, and at every wavenumber point, how much those
 frames *disagree* with each other becomes the error estimate. No
 assumptions about shot noise or detector characteristics are needed —
