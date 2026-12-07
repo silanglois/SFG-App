@@ -189,6 +189,17 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
 
         layout.addStretch()
 
+        self._legend_label = QLabel("Legend:")
+        self._legend_combo = QComboBox()
+        self._legend_combo.addItems(["No legend", "Minimized legend", "Full legend"])
+        self._legend_combo.setCurrentIndex(1)
+        self._legend_combo.setToolTip(
+            "Minimized legend shows one entry per component (the frames of "
+            "Raw/Despiked collapse into one); Full legend lists every curve"
+        )
+        layout.addWidget(self._legend_label)
+        layout.addWidget(self._legend_combo)
+
         self._process_btn = QPushButton("▶ Process all")
         self._process_btn.setToolTip("Run full pipeline from scratch")
         self._process_btn.setFixedWidth(110)
@@ -543,7 +554,8 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
             )
 
         # view combos — just replot, no reprocess needed
-        for widget in [self._pair_combo, self._source_combo, self._view_combo]:
+        for widget in [self._pair_combo, self._source_combo, self._view_combo,
+                       self._legend_combo]:
             widget.currentIndexChanged.connect(self._redraw_timer.start)
 
         # normalization checkboxes — just replot
@@ -643,6 +655,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                     self._plot_normalization(cache["normalization"])
                 except Exception as e:
                     logger.warning("Normalization plot failed: %s", e, exc_info=True)
+            self._apply_legend()
             if self._cb_phase.isChecked():
                 self.plot_widget.figure.tight_layout(rect=[0, 0, 1, 1])
             else:
@@ -659,6 +672,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
 
         if step == "raw":
             self._plot_raw()
+            self._apply_legend()
             self.plot_widget.sync_x_range()
             self.plot_widget.canvas.draw_idle()
             return
@@ -674,6 +688,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 self.plot_widget.set_labels(
                     title=f"{PR_STEP_LABELS[step]} — adjust parameters to compute"
                 )
+            self._apply_legend()
             self.plot_widget.sync_x_range()
             self.plot_widget.canvas.draw_idle()
             return
@@ -691,6 +706,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                 plotter(cache[step])
         except Exception as e:
             logger.warning("PR-SFG plot failed at '%s': %s", step, e, exc_info=True)
+        self._apply_legend()
 
         if step_changed:
             self.plot_widget.sync_x_range()
@@ -699,6 +715,59 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
 
         self.plot_widget.figure.tight_layout()
         self.plot_widget.canvas.draw_idle()
+
+    def _apply_legend(self):
+        """One legend for whatever the current step drew, per the Legend
+        combo. Lines are gathered from every axes in the figure, so curves
+        on a twinx() overlay (window, FFT mask, phase) are included; hidden
+        lines, lines on a hidden axes, and "_"-labelled ones are skipped.
+        Minimized collapses lines sharing a `_legend_group` (the per-frame
+        curves of Raw/Despiked) into one entry per component."""
+        ax = self.plot_widget.ax
+        old = ax.get_legend()
+        if old is not None:
+            old.remove()
+
+        mode = self._legend_combo.currentText()
+        if mode == "No legend":
+            return
+
+        lines = [
+            line
+            for a in self.plot_widget.figure.axes if a.get_visible()
+            for line in a.get_lines()
+            if line.get_visible() and line.get_label()
+            and not line.get_label().startswith("_")
+        ]
+        if not lines:
+            return
+
+        if mode == "Full legend":
+            ax.legend(lines, [l.get_label() for l in lines], fontsize=8)
+            return
+
+        import matplotlib.colors as mcolors
+        import matplotlib.lines as mlines
+        groups: dict[object, list] = {}
+        for line in lines:
+            groups.setdefault(getattr(line, "_legend_group", None) or line, []).append(line)
+
+        handles, labels = [], []
+        for key, members in groups.items():
+            if len(members) == 1:
+                handles.append(members[0])
+                labels.append(members[0].get_label() if not isinstance(key, str) else key)
+                continue
+            colors = {mcolors.to_hex(m.get_color()) for m in members}
+            first = members[0]
+            handles.append(mlines.Line2D(
+                [], [],
+                color=first.get_color() if len(colors) == 1 else "gray",
+                linestyle=first.get_linestyle(), linewidth=first.get_linewidth(),
+                marker=first.get_marker(),
+            ))
+            labels.append(f"{key} ({len(members)} frames)")
+        ax.legend(handles, labels, fontsize=8)
 
     def _component(self) -> str:
         """'sample' / 'reference' / 'both', from the Pair combo."""
@@ -776,12 +845,14 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                     fd = sig_src.frame(fid)
                     wl = fd["Wavelength"].to_numpy()
                     is_excluded = fid in excluded
-                    self.plot_widget.ax.plot(
+                    line, = self.plot_widget.ax.plot(
                         wl, fd["Intensity"].to_numpy(),
                         alpha=0.2 if is_excluded else 0.8,
                         linestyle=":" if is_excluded else "-",
                         label=f"{pair_label} sig F{fid}" + (" (excluded)" if is_excluded else ""),
                     )
+                    line._legend_group = (f"{pair_label} signal"
+                                          + (" (excluded)" if is_excluded else ""))
                 if self._show_spikes_checkbox.isChecked():
                     self._plot_spike_markers(sig_role, sig_src, excluded)
             if self._show_background() and bg_src:
@@ -790,12 +861,14 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                     fd = bg_src.frame(fid)
                     wl = fd["Wavelength"].to_numpy()
                     is_excluded = fid in excluded
-                    self.plot_widget.ax.plot(
+                    line, = self.plot_widget.ax.plot(
                         wl, fd["Intensity"].to_numpy(),
                         linestyle=":" if is_excluded else "--",
                         alpha=0.2 if is_excluded else 0.6,
                         label=f"{pair_label} BG F{fid}" + (" (excluded)" if is_excluded else ""),
                     )
+                    line._legend_group = (f"{pair_label} BG"
+                                          + (" (excluded)" if is_excluded else ""))
                 if self._show_spikes_checkbox.isChecked():
                     self._plot_spike_markers(bg_role, bg_src, excluded)
         self.plot_widget.set_labels(
@@ -863,12 +936,14 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                     fd = sig_src.frame(fid)
                     wl = fd["Wavelength"].to_numpy()
                     is_excluded = fid in excluded
-                    self.plot_widget.ax.plot(
+                    line, = self.plot_widget.ax.plot(
                         wl, fd["Intensity"].to_numpy(),
                         alpha=0.2 if is_excluded else 0.8,
                         linestyle=":" if is_excluded else "-",
                         label=f"{pair_label} sig F{fid}" + (" (excluded)" if is_excluded else ""),
                     )
+                    line._legend_group = (f"{pair_label} signal"
+                                          + (" (excluded)" if is_excluded else ""))
                 if self._show_spikes_checkbox.isChecked():
                     self._plot_spike_markers(sig_role, raw_sources[sig_role], excluded)
             if self._show_background() and bg_src:
@@ -877,12 +952,14 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                     fd = bg_src.frame(fid)
                     wl = fd["Wavelength"].to_numpy()
                     is_excluded = fid in excluded
-                    self.plot_widget.ax.plot(
+                    line, = self.plot_widget.ax.plot(
                         wl, fd["Intensity"].to_numpy(),
                         linestyle=":" if is_excluded else "--",
                         alpha=0.2 if is_excluded else 0.6,
                         label=f"{pair_label} BG F{fid}" + (" (excluded)" if is_excluded else ""),
                     )
+                    line._legend_group = (f"{pair_label} BG"
+                                          + (" (excluded)" if is_excluded else ""))
                 if self._show_spikes_checkbox.isChecked():
                     self._plot_spike_markers(bg_role, raw_sources[bg_role], excluded)
         self.plot_widget.set_labels(
@@ -963,11 +1040,6 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                     linewidth=0.8, linestyle=":", label="Window")
             ax2.set_ylabel("Window weight", color="gray")
             ax2.set_ylim(-0.1, 1.3)
-            lines1, labels1 = self.plot_widget.ax.get_legend_handles_labels()
-            lines2, labels2 = ax2.get_legend_handles_labels()
-            self.plot_widget.ax.legend(
-                lines1 + lines2, labels1 + labels2, fontsize=8
-            )
             window_type = self._pre_window_editor.window_type()
             title = (f"BG Subtraction — Subtracted result + window "
                      f"({window_type}: {WINDOW_TYPE_NAMES.get(window_type, '?')})")
@@ -994,9 +1066,6 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                  linewidth=0.8, linestyle=":", label="FFT mask")
         ax2.set_ylabel("Mask weight", color="firebrick")
         ax2.set_ylim(-0.1, 1.3)
-        lines1, labels1 = self.plot_widget.ax.get_legend_handles_labels()
-        lines2, labels2 = ax2.get_legend_handles_labels()
-        self.plot_widget.ax.legend(lines1 + lines2, labels1 + labels2, fontsize=8)
         window_type = self._fft_window_editor.window_type()
         type_name = WINDOW_TYPE_NAMES.get(window_type, "?")
         self.plot_widget.set_labels(
@@ -1126,15 +1195,7 @@ class PRSFGPanel(QWidget, DockablePlotPanel):
                     alpha=0.2, color="gray"
                 )
 
-        # ── Legend ────────────────────────────────────────────────────────────────
-        lines1 = [l for l in ax.get_lines()
-                if l.get_visible() and l.get_label()
-                and not l.get_label().startswith("_")]
-        lines2 = [self._norm_lines["phase"]] if self._cb_phase.isChecked() else []
-        all_lines  = lines1 + lines2
-        all_labels = [l.get_label() for l in all_lines]
-        if all_lines:
-            ax.legend(all_lines, all_labels, fontsize=8)
+        # legend: _apply_legend(), called by _refresh_plot() after this
 
         self.plot_widget.set_labels(
             xlabel="Wavenumber (cm$^{-1}$)",

@@ -92,3 +92,73 @@ def test_window_editors_reprocess_from_their_own_step(panel, monkeypatch):
     panel._pre_window_editor.spinbox("hg_left").setValue(0.7)
     panel._fft_window_editor.type_combo.setCurrentIndex(0)
     assert calls == ["bg_smooth", "fft_filter"]
+
+
+# ── Legend control ────────────────────────────────────────────────────────────
+
+def _legend_labels(panel):
+    legend = panel.plot_widget.ax.get_legend()
+    return None if legend is None else [t.get_text() for t in legend.get_texts()]
+
+
+def _legend_mode(panel, mode):
+    panel._legend_combo.setCurrentText(mode)
+    panel._refresh_plot()
+
+
+def test_legend_combo_is_offered_on_every_step_and_defaults_to_minimized(panel):
+    assert panel._legend_combo.currentText() == "Minimized legend"
+    panel._run_from_step("bg_smooth")
+    for step in ("raw", "despiked", "averaged", "bg_smooth", "fft_filter", "ifft", "normalization"):
+        panel._step_radios[step].setChecked(True)
+        assert not panel._legend_combo.isHidden(), step
+
+
+def test_full_legend_lists_every_frame_minimized_one_per_component(panel):
+    _show(panel, "raw", "Both pairs")
+    _legend_mode(panel, "Full legend")
+    assert len(_legend_labels(panel)) == 8          # 2 frames x 4 components
+
+    _legend_mode(panel, "Minimized legend")
+    assert _legend_labels(panel) == [
+        "Sample signal (2 frames)", "Sample BG (2 frames)",
+        "Ref signal (2 frames)", "Ref BG (2 frames)",
+    ]
+
+
+def test_excluded_frames_get_their_own_minimized_entry(panel):
+    panel._set_exclude_frames(panel._matched_index, "signal", {2})
+    _show(panel, "raw", "Sample pair")
+    _legend_mode(panel, "Minimized legend")
+    labels = _legend_labels(panel)
+    assert "Sample signal" in labels and "Sample signal (excluded)" in labels
+
+
+def test_no_legend_removes_it_on_every_kind_of_step(panel):
+    panel._run_from_step("bg_smooth")
+    _legend_mode(panel, "No legend")
+    for step in ("raw", "fft_filter", "normalization"):
+        _show(panel, step, "Both pairs")
+        assert panel.plot_widget.ax.get_legend() is None, step
+    # the in-place normalization redraw path too
+    panel._cb_real.setChecked(False)
+    panel._refresh_plot()
+    assert panel.plot_widget.ax.get_legend() is None
+
+
+def test_full_legend_includes_twin_axis_curves(panel):
+    panel._run_from_step("bg_smooth")
+    _legend_mode(panel, "Full legend")
+    _show(panel, "fft_filter", "Both pairs")
+    assert "FFT mask" in _legend_labels(panel)
+
+
+def test_phase_appears_in_the_legend_only_when_plotted(panel):
+    panel._run_from_step("bg_smooth")
+    _show(panel, "normalization", "Both pairs")
+    panel._cb_phase.setChecked(False)
+    panel._refresh_plot()
+    assert "Phase (°)" not in _legend_labels(panel)
+    panel._cb_phase.setChecked(True)
+    panel._refresh_plot()
+    assert "Phase (°)" in _legend_labels(panel)
